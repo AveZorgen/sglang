@@ -1,11 +1,14 @@
 """Measure demand page-in for the Qwen3.5-35B-A3B BF16 expert row sizes.
 
-PYTHONPATH=python python test/manual/ascend/bench_paged_experts_graph_transfer.py --slots 64
+PYTHONPATH=python:"$PYTHONPATH" python test/manual/ascend/bench_paged_experts_graph_transfer.py --slots 64
 
 Each mode starts with experts 0..K-1. The same routes alternate between
 two working sets. DMA uses the host LRU and the serving store's page_in.
 The independent GEMM gives side-stream DMA an opportunity to overlap. The
 consumer reads both tables on the compute stream before their slots are reused.
+Source CANN set_env.sh before running. Sweep --gemm-size to vary the independent
+compute duration, which is a synthetic workload. Compare its reported compute_ms
+with transfer_ms when interpreting overlap.
 """
 
 import argparse
@@ -22,7 +25,7 @@ from sglang.srt.layers.moe.paged_experts.store import HostExpertStore
 from sglang.srt.model_executor.cuda_graph_config import CudaGraphConfig
 from sglang.srt.runtime_context import get_context
 
-ROWS = {"w13": ((2048, 1024), torch.bfloat16), "w2": ((1024, 1024), torch.bfloat16)}
+ROWS = {"w13": ((1024, 2048), torch.bfloat16), "w2": ((2048, 512), torch.bfloat16)}
 
 
 def stamp(stream):
@@ -187,7 +190,12 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--slots", type=int, default=64)
     parser.add_argument("--iterations", type=int, default=20)
-    parser.add_argument("--gemm-size", type=int, default=1024)
+    parser.add_argument(
+        "--gemm-size",
+        type=int,
+        default=1024,
+        help="Square synthetic GEMM dimension; sweep this to vary overlap opportunity.",
+    )
     parser.add_argument("--device", default="npu:0")
     args = parser.parse_args()
     if min(args.slots, args.iterations, args.gemm_size) < 1:
@@ -204,6 +212,7 @@ def main():
                 torch_npu=torch_npu.__version__,
                 triton=triton.__version__,
                 device=torch.npu.get_device_name(),
+                row_shapes={name: shape for name, (shape, _) in ROWS.items()},
             )
         )
     )

@@ -1,7 +1,7 @@
 """Check synthetic BF16 MoE graph replay and eager handoff on Ascend.
 
 Run from the repo with torch-npu, Triton-Ascend and CANN available:
-    PYTHONPATH=python python test/manual/ascend/check_paged_experts_graph_moe.py
+    PYTHONPATH=python:"$PYTHONPATH" python test/manual/ascend/check_paged_experts_graph_moe.py
 """
 
 import argparse

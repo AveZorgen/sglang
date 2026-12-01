@@ -1,10 +1,14 @@
 """Compare model decode from the same paged prefill on one NPU.
 
 Use the same model, K, dtype, GDN and attention environment in fresh processes.
-Pass the ordinary sglang server arguments. For example, with the RFC's BF16 ND
-environment and MODEL set to the checkpoint:
+Source your installed CANN set_env.sh first so acl is importable, including
+CANN's python/site-packages on PYTHONPATH. Keep that path when adding this checkout.
+Set MODEL to the checkpoint and use these settings in both processes:
 
-  PYTHONPATH=python python test/manual/ascend/check_paged_experts_graph_decode.py \
+  export SGLANG_NPU_DISABLE_ACL_FORMAT_WEIGHT=1
+  export SGLANG_MAMBA_SSM_DTYPE=bfloat16
+  export ASCEND_USE_FIA=1
+  PYTHONPATH=python:"$PYTHONPATH" python test/manual/ascend/check_paged_experts_graph_decode.py \
     --model-path "$MODEL" --enable-paged-experts --paged-experts-num-resident 64 \
     --disable-shared-experts-fusion --dtype bfloat16 --disable-decode-cuda-graph \
     --disable-prefill-cuda-graph --write-eager /tmp/eager.json
