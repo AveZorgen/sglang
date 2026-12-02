@@ -20,7 +20,7 @@ class TestProfile(unittest.TestCase):
         paged_profile._profiler = None
         paged_profile._directory = None
 
-    def test_snapshots_select_current_bucket_and_detect_stale_replay(self):
+    def test_stable_buffer_survives_bucket_changes_and_lower_residency_stamp(self):
         class Executor:
             def bind(self, layer):
                 pass
@@ -28,52 +28,107 @@ class TestProfile(unittest.TestCase):
             def run(self, layer, dispatch):
                 return "output"
 
-        module = SimpleNamespace(AscendDeviceExecutor=Executor)
-        instrument_executor(module)
+        instrument_executor(SimpleNamespace(AscendDeviceExecutor=Executor))
         executor = Executor()
         executor.store = SimpleNamespace(
-            host={"w": torch.empty(8, 2, dtype=torch.bfloat16)}
+            host={"w": torch.empty(16, 2, dtype=torch.bfloat16)}
         )
         executor.residency = SimpleNamespace(
-            step=torch.tensor([10], dtype=torch.int32),
+            step=torch.tensor([100], dtype=torch.int32),
             count=torch.tensor([1], dtype=torch.int32),
-            expert_slot=torch.empty(8),
+            expert_slot=torch.empty(16),
+            slot_expert=torch.empty(8),
         )
         executor.bind(SimpleNamespace(layer_id=3))
-        dispatch = SimpleNamespace(
-            topk_output=SimpleNamespace(topk_ids=torch.tensor([[1, 1, -1, 8]]))
-        )
-        with patch.object(
-            torch,
-            "npu",
-            SimpleNamespace(is_current_stream_capturing=lambda: True),
-            create=True,
+        address = executor._profile_buffer.data_ptr()
+        for stamp, ids, unique in (
+            (100, [[1, 1], [-1, 16], [3, 5], [7, 9]], 5),
+            (10, [[2, 2]], 1),
+            (11, [[2, 3], [4, 5], [6, 7], [8, 9]], 8),
+            (12, [[2, 3], [4, 5]], 4),
         ):
-            self.assertEqual(executor.run(None, dispatch), "output")
-        self.assertEqual(counters()[0]["unique_experts"], 1)
-        executor.residency.step.fill_(11)
-        dispatch.topk_output.topk_ids = torch.tensor([[2, 3]])
-        with patch.object(
-            torch,
-            "npu",
-            SimpleNamespace(is_current_stream_capturing=lambda: True),
-            create=True,
+            with self.subTest(stamp=stamp, tokens=len(ids)):
+                executor.residency.step.fill_(stamp)
+                dispatch = SimpleNamespace(
+                    topk_output=SimpleNamespace(topk_ids=torch.tensor(ids))
+                )
+                self.assertEqual(executor.run(None, dispatch), "output")
+                row = counters()[0]
+                self.assertEqual(executor._profile_buffer.data_ptr(), address)
+                self.assertEqual(row["stamp"], stamp)
+                self.assertEqual(row["unique_experts"], unique)
+                self.assertEqual(row["routes"], 2 * len(ids))
+                self.assertEqual(row["padded_tokens"], len(ids))
+                self.assertEqual(row["transferred_bytes"], 4)
+        executor.residency.step.fill_(13)
+        with self.assertRaisesRegex(
+            RuntimeError, "layer 3.*snapshot_step=12, current_step=13"
         ):
-            executor.run(None, dispatch)
-        row = counters()[0]
-        self.assertEqual(
-            (
-                row["layer"],
-                row["unique_experts"],
-                row["misses"],
-                row["transferred_bytes"],
-            ),
-            (3, 2, 1, 4),
-        )
-        self.assertEqual(row["padded_tokens"], 1)
-        executor.residency.step.fill_(12)
-        with self.assertRaisesRegex(RuntimeError, "stale"):
             counters()
+        executor.residency.step.fill_(12)
+        executor._profile_buffer[1] = 9
+        with self.assertRaisesRegex(RuntimeError, "misses=9"):
+            counters()
+
+    @unittest.skipUnless(
+        hasattr(torch, "npu") and torch.npu.is_available(), "Ascend NPU required"
+    )
+    def test_shared_graph_pool_and_replay_eager_replay(self):
+        class Executor:
+            def bind(self, layer):
+                pass
+
+            def run(self, layer, dispatch):
+                self.residency.step.add_(1)
+                self.residency.count.fill_(1)
+                return dispatch.topk_output.topk_ids + 1
+
+        from sglang.srt.layers.moe.paged_experts.residency import DeviceResidency
+
+        instrument_executor(SimpleNamespace(AscendDeviceExecutor=Executor))
+        executor = Executor()
+        executor.residency = DeviceResidency(16, 8, "npu:0")
+        executor.store = SimpleNamespace(
+            host={"w": torch.empty(16, 2, dtype=torch.bfloat16)}
+        )
+        executor.bind(SimpleNamespace(layer_id=3))
+        pool = torch.npu.graph_pool_handle()
+        stream = torch.npu.Stream()
+        graphs = {}
+        try:
+            for bs in (4, 2, 1):
+                ids = torch.ones((bs, 2), dtype=torch.int32, device="npu:0")
+                dispatch = SimpleNamespace(topk_output=SimpleNamespace(topk_ids=ids))
+                stream.wait_stream(torch.npu.current_stream())
+                with torch.npu.stream(stream):
+                    executor.run(None, dispatch)
+                stream.synchronize()
+                graph = torch.npu.NPUGraph()
+                graphs[bs] = (graph, ids)
+                with torch.npu.graph(
+                    graph, pool=pool, stream=stream, auto_dispatch_capture=True
+                ):
+                    executor.run(None, dispatch)
+                torch.npu.current_stream().wait_stream(stream)
+            for bs in (4, 1, 2, 4):
+                graph, ids = graphs[bs]
+                ids.fill_(bs)
+                graph.replay()
+                torch.npu.synchronize()
+                row = counters()[0]
+                self.assertEqual(
+                    (row["padded_tokens"], row["routes"], row["unique_experts"]),
+                    (bs, 2 * bs, 1),
+                )
+                # Eager work advances residency between replays of different buckets.
+                executor.run(
+                    None, SimpleNamespace(topk_output=SimpleNamespace(topk_ids=ids))
+                )
+            torch.npu.synchronize()
+        finally:
+            torch.npu.synchronize()
+            for graph, _ in graphs.values():
+                graph.reset()
 
     def test_only_selected_decode_window_starts_and_stops_profiler(self):
         class Runner:

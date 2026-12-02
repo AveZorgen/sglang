@@ -19,7 +19,11 @@ def instrument_executor(module):
 
     def bind_profile(executor, layer):
         bind(executor, layer)
-        executor._profile_snapshots = []
+        r = executor.residency
+        # Allocate outside the shared graph pool so every bucket writes the same stable buffer.
+        executor._profile_buffer = torch.full(
+            (4 + r.slot_expert.numel(),), -1, dtype=torch.int32, device=r.step.device
+        )
         executor._profile_layer = getattr(layer, "layer_id", len(_executors))
         executor._profile_row_bytes = sum(
             h[0].nbytes for h in executor.store.host.values()
@@ -28,12 +32,14 @@ def instrument_executor(module):
 
     def run_profile(executor, layer, dispatch_output):
         output = run(executor, layer, dispatch_output)
-        if torch.npu.is_current_stream_capturing():
-            r = executor.residency
-            ids = dispatch_output.topk_output.topk_ids
-            # The captured copy refreshes on every replay, after this layer's GEMM.
-            snapshot = torch.cat([r.step, r.count, ids.flatten().int()])
-            executor._profile_snapshots.append((tuple(ids.shape), snapshot))
+        r = executor.residency
+        ids = dispatch_output.topk_output.topk_ids
+        snapshot = executor._profile_buffer
+        snapshot[:1].copy_(r.step)
+        snapshot[1:2].copy_(r.count)
+        snapshot[2].fill_(ids.shape[0])
+        snapshot[3].fill_(ids.numel())
+        snapshot[4 : 4 + ids.numel()].copy_(ids.flatten())
         return output
 
     cls.bind, cls.run = bind_profile, run_profile
@@ -98,24 +104,29 @@ def start_profile(runner):
 def counters():
     rows = []
     for executor in _executors:
-        snapshots = [
-            (shape, tensor.cpu().tolist())
-            for shape, tensor in executor._profile_snapshots
-        ]
-        if not snapshots:
-            raise RuntimeError("Paged profile: no captured counters for a paged layer")
-        shape, values = max(snapshots, key=lambda item: item[1][0])
-        stamp, misses, *ids = values
+        stamp, misses, padded_tokens, routes, *ids = (
+            executor._profile_buffer.cpu().tolist()
+        )
+        current_stamp = executor.residency.step.item()
         experts = executor.residency.expert_slot.numel()
-        valid = {e for e in ids if 0 <= e < experts}
-        if stamp != executor.residency.step.item() or not 0 <= misses <= len(valid):
-            raise RuntimeError("Paged profile: stale or inconsistent captured counters")
+        valid = {e for e in ids[:routes] if 0 <= e < experts}
+        if (
+            stamp != current_stamp
+            or not 0 <= routes <= len(ids)
+            or not 0 <= padded_tokens <= routes
+            or not 0 <= misses <= len(valid)
+        ):
+            raise RuntimeError(
+                f"Paged profile: stale or inconsistent captured counters for layer "
+                f"{executor._profile_layer}: snapshot_step={stamp}, current_step={current_stamp}, "
+                f"tokens={padded_tokens}, routes={routes}, misses={misses}, unique={len(valid)}"
+            )
         rows.append(
             dict(
                 layer=executor._profile_layer,
                 stamp=stamp,
-                padded_tokens=shape[0],
-                routes=len(ids),
+                padded_tokens=padded_tokens,
+                routes=routes,
                 unique_experts=len(valid),
                 misses=misses,
                 transferred_bytes=misses * executor._profile_row_bytes,
