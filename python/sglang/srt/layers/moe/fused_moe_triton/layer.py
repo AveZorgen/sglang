@@ -262,7 +262,14 @@ def create_moe_dispatcher(
         # weighted unpermute) runs in the MoE runner's permute hooks, see
         # moe_runner/ascend.py.
         if _is_npu and a2a_backend.is_none():
-            _validate_ascend_no_a2a_layout(moe_runner_config)
+            from sglang.srt.layers.moe.paged_experts import PagedExpertsMoEMethod
+
+            # Paged EP remaps local IDs into a separate K-expert runner.
+            if not (
+                isinstance(quant_method, PagedExpertsMoEMethod)
+                and quant_method.expert_parallel
+            ):
+                _validate_ascend_no_a2a_layout(moe_runner_config)
         return StandardDispatcher(moe_runner_config)
     elif (
         a2a_backend.is_deepep()

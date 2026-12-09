@@ -23,6 +23,7 @@ from sglang.srt.layers.moe.paged_experts.formats import (
     FORMATS,
     ExpertFormat,
     PostLoad,
+    UnquantizedFormat,
     expert_params,
     format_for,
 )
@@ -35,6 +36,7 @@ from sglang.srt.layers.moe.paged_experts.runners import (
 )
 from sglang.srt.layers.moe.paged_experts.store import ExpertLoads, accelerator_type
 from sglang.srt.layers.moe.topk import TopKOutputChecker
+from sglang.srt.layers.moe.utils import get_moe_a2a_backend
 from sglang.srt.layers.parameter import BasevLLMParameter
 from sglang.srt.layers.quantization.base_config import FusedMoEMethodBase
 from sglang.srt.model_executor.cuda_graph_config import (
@@ -74,12 +76,14 @@ class PagedExpertsMoEMethod(FusedMoEMethodBase, torch.nn.Module):
         num_resident: int,
         graphs: bool = False,
         auto_size: bool = False,
+        expert_parallel: bool = False,
     ):
         torch.nn.Module.__init__(self)
         self.base_method = base_method
         self.format = expert_format
         self.num_experts = num_experts
         self.num_resident = num_resident
+        self.expert_parallel = expert_parallel
         self.host_rows = (
             num_experts  # experts in pinned host rows: fewer on the disk tier
         )
@@ -107,8 +111,6 @@ class PagedExpertsMoEMethod(FusedMoEMethodBase, torch.nn.Module):
         params_dtype,
         **extra,
     ):
-        # The GPU table has K rows. The loader below sends all E experts to the host store,
-        # so the native expert-id remap never sees ids >= K.
         self._set_num_slots(layer, self.num_resident)
         # What a step's working memory follows from (``RunnerContract.prefill_bytes``).
         self.hidden_size = hidden_size
@@ -155,18 +157,8 @@ class PagedExpertsMoEMethod(FusedMoEMethodBase, torch.nn.Module):
                 expert_id=0,
             )
 
-        def weight_loader(param, loaded_weight, weight_name, shard_id, *rest, **kwargs):
+        def load_expert(param, loaded_weight, weight_name, shard_id, expert_id):
             loads = self.loads
-            expert_id = kwargs.get("expert_id", rest[0] if rest else None)
-            if expert_id is None:
-                # A stacked checkpoint tensor (e.g. gpt-oss) holds every expert at once: the
-                # call goes as made to the layer's native loader, on a table of every expert.
-                stacked = torch.nn.Parameter(self._table(name), requires_grad=False)
-                stacked.__dict__.update(param.__dict__)
-                self.native_loader(
-                    stacked, loaded_weight, weight_name, shard_id, *rest, **kwargs
-                )
-                return
             write = functools.partial(
                 load_row, param, loaded_weight, weight_name, shard_id
             )
@@ -175,6 +167,36 @@ class PagedExpertsMoEMethod(FusedMoEMethodBase, torch.nn.Module):
             ):
                 return
             write(self._table(name)[expert_id : expert_id + 1])
+
+        def weight_loader(param, loaded_weight, weight_name, shard_id, *rest, **kwargs):
+            expert_id = kwargs.get("expert_id", rest[0] if rest else None)
+            if expert_id is None:
+                if self.expert_parallel:
+                    if loaded_weight.ndim != param.ndim or (
+                        loaded_weight.shape[0] != layer.num_experts
+                    ):
+                        raise ValueError(
+                            "Paged experts with EP requires stacked weights in global "
+                            "expert order, with one row per model expert"
+                        )
+                    start = layer.moe_ep_rank * self.num_experts
+                    loaded_weight = loaded_weight[start : start + self.num_experts]
+                    if shard_id != "w13":
+                        for local_id, weight in enumerate(loaded_weight.unbind()):
+                            load_expert(param, weight, weight_name, shard_id, local_id)
+                        return
+                # The native fused loader takes an expert table in storage order.
+                stacked = torch.nn.Parameter(self._table(name), requires_grad=False)
+                stacked.__dict__.update(param.__dict__)
+                self.native_loader(
+                    stacked, loaded_weight, weight_name, shard_id, *rest, **kwargs
+                )
+                return
+            if self.expert_parallel:
+                expert_id = layer._map_global_expert_id_to_local_expert_id(expert_id)
+                if expert_id < 0:
+                    return
+            load_expert(param, loaded_weight, weight_name, shard_id, expert_id)
 
         return weight_loader
 
@@ -193,6 +215,10 @@ class PagedExpertsMoEMethod(FusedMoEMethodBase, torch.nn.Module):
         # contract needs its own (e.g. a combining runner that rejects ``no_combine``).
         self.contract = None
         self._create_runner(layer)
+        if self.expert_parallel and (
+            self.runner is None or not self.runner.runner_backend.is_ascend()
+        ):
+            raise RuntimeError("Paged experts with EP requires the Ascend MoE runner")
         self.contract = contract_for(self.runner)
         self.contract.check_layer(layer, self.format)
         check_runs_its_runner(self.base_method)
@@ -245,7 +271,7 @@ class PagedExpertsMoEMethod(FusedMoEMethodBase, torch.nn.Module):
     def _expert_cache(self, layer) -> Optional[ExpertCache]:
         """The layer's expert cache entry, once its checkpoint files are loaded: for a layer
         of more than K experts, with --paged-experts-enable-disk."""
-        if self.num_experts <= self.num_resident:
+        if self.expert_parallel or self.num_experts <= self.num_resident:
             return None
         rows = self.loads.rows_like
         if not get_exec().moe.paged_experts_enable_disk:
@@ -317,6 +343,10 @@ class PagedExpertsMoEMethod(FusedMoEMethodBase, torch.nn.Module):
         return offset
 
     def _set_num_slots(self, layer, num_slots: int) -> None:
+        # EP ownership and dispatch use the original expert counts. Single-rank
+        # formats may still use the layer's expert counts for physical shapes.
+        if self.expert_parallel:
+            return
         layer.num_local_experts = num_slots
         layer._num_local_routed = layer._num_global_routed = num_slots
 
@@ -485,6 +515,7 @@ def make_for_layer(layer, base_method) -> PagedExpertsMoEMethod:
         num_resident=num_resident,
         graphs=not cuda_graph_fully_disabled(),
         auto_size=requested is None,
+        expert_parallel=layer.moe_ep_size > 1,
     )
 
 
@@ -523,10 +554,52 @@ def check_paged_experts_compat(layer, expert_format) -> None:
 
     problems = []
     parallel = get_parallel()
-    for name in ("tp_size", "ep_size", "pp_size", "dp_size"):
+    moe = get_exec().moe
+    expert_parallel = layer.moe_ep_size > 1
+    for name in (
+        ("pp_size", "dp_size")
+        if expert_parallel
+        else ("tp_size", "ep_size", "pp_size", "dp_size")
+    ):
         if getattr(parallel, name) > 1:
-            problems.append(f"--{name.replace('_', '-')} must be 1 (single GPU only)")
-    if get_exec().moe.enable_eplb:
+            problems.append(f"--{name.replace('_', '-')} must be 1")
+    if expert_parallel:
+        if (
+            accelerator_type() != "npu"
+            or not isinstance(expert_format, UnquantizedFormat)
+            or layer.params_dtype != torch.bfloat16
+        ):
+            problems.append("EP requires unquantized BF16 experts on Ascend")
+        if not get_moe_a2a_backend().is_none():
+            problems.append("EP requires --moe-a2a-backend none")
+        if (
+            parallel.tp_size != layer.moe_ep_size
+            or parallel.moe_dp_size != 1
+            or parallel.attn_dp_size != 1
+            or parallel.attn_cp_size != 1
+            or parallel.dwdp_size != 1
+        ):
+            problems.append(
+                "EP requires --tp-size equal to --ep-size, with MoE TP, "
+                "MoE DP, attention DP/CP and DWDP all at size 1"
+            )
+        if (
+            moe.init_expert_location != "trivial"
+            or moe.ep_num_redundant_experts
+            or moe.ep_dispatch_algorithm is not None
+            or moe.elastic_ep_backend is not None
+            or parallel.ep_join_rank_offset
+        ):
+            problems.append("EP requires fixed contiguous expert placement")
+        if layer.use_presharded_weights:
+            problems.append("EP requires unsharded checkpoint weights")
+        if _requested_num_resident() is None:
+            problems.append("EP requires an explicit --paged-experts-num-resident")
+        if moe.paged_experts_enable_disk:
+            problems.append("EP does not support --paged-experts-enable-disk")
+        if get_lora().enable_lora or get_lora().lora_paths:
+            problems.append("EP does not support LoRA")
+    if moe.enable_eplb:
         problems.append("--enable-eplb is not supported")
     if get_spec().speculative_algorithm:
         problems.append("speculative decoding is not supported")
@@ -571,7 +644,7 @@ def check_paged_experts_compat(layer, expert_format) -> None:
             f"{type(layer.quant_method).__name__} experts are not supported; supported are "
             + ", ".join(fmt.label for fmt in FORMATS)
         )
-    if get_exec().moe.enable_fused_moe_sum_all_reduce:
+    if moe.enable_fused_moe_sum_all_reduce:
         problems.append(
             "--enable-fused-moe-sum-all-reduce is not supported: paged experts sums the "
             "top-k outputs itself"

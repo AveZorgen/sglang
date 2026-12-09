@@ -84,9 +84,10 @@ requests, and breakable prefill graphs run the paged MoE layers as eager breaks.
   | ModelOpt NVFP4 | Marlin | pass `--moe-runner-backend marlin`; runs W4A16 |
 
   Other quantization methods and MoE runners are rejected at startup.
-- **Single GPU:** tensor, expert, pipeline and data parallelism, EPLB, fused shared experts
-  (use `--disable-shared-experts-fusion`) and `--enable-fused-moe-sum-all-reduce` are rejected
-  at startup.
+- **Parallelism:** Paged Experts runs on one device by default. Ascend also supports the
+  fixed expert parallel configuration below. Pipeline and data parallelism, EPLB,
+  fused shared experts (use `--disable-shared-experts-fusion`), and
+  `--enable-fused-moe-sum-all-reduce` are rejected at startup.
 - **Speculative decoding** is rejected at startup.
 - **Load formats:** `--load-format auto` (the default), `safetensors`, `pt`, `npcache`,
   `mistral`, `fastsafetensors`, `instanttensor` and `runai_streamer`. The others are rejected
@@ -118,6 +119,28 @@ requests, and breakable prefill graphs run the paged MoE layers as eager breaks.
   loaded into a pageable copy of every expert, as large as the host store. With
   `--paged-experts-enable-disk`, later starts read the experts from the
   [expert cache](#the-expert-cache) instead.
+
+### Expert parallelism on Ascend
+
+Use the Ascend MoE runner with unquantized BF16 ND weights and eager execution. Set
+`--tp-size` equal to `--ep-size` so each MoE expert has a single owner and needs no tensor
+sharding. Each rank stores its assigned experts in pinned host memory and keeps up to
+`K` of them resident per layer. For a layer with `E_local` experts per rank, paging reduces
+resident expert weight storage to `K / E_local` of full residency when `K < E_local`.
+Ranks reduce the partial outputs once per layer.
+
+```bash
+SGLANG_NPU_DISABLE_ACL_FORMAT_WEIGHT=1 sglang serve --model-path MODEL_PATH \
+  --dtype bfloat16 --tp-size 2 --ep-size 2 --moe-a2a-backend none \
+  --disable-decode-cuda-graph --disable-prefill-cuda-graph \
+  --disable-shared-experts-fusion \
+  --enable-paged-experts --paged-experts-num-resident 16
+```
+
+Set `K` explicitly to at least the router's top-k. Use fixed contiguous placement and
+an unsharded checkpoint. This mode supports the standard dispatcher and keeps
+attention DP, attention CP, MoE DP, and DWDP at size 1. Auto sizing, the disk cache,
+and LoRA are unavailable with paged EP.
 
 ## How It Works
 

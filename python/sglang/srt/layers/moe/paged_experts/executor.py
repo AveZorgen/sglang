@@ -77,6 +77,10 @@ class EagerExecutor:
         r = self.device_residency
         routed = counts.tolist() if r is None else r.load_into(self.policy, counts)
         distinct = [e for e in range(self.num_experts) if routed[e]]
+        if not distinct:
+            return StandardCombineInput(
+                hidden_states=torch.zeros_like(dispatch_output.hidden_states)
+            )
         with self.store.host_planned():
             waves = plan_waves(
                 policy=self.policy,
@@ -125,8 +129,6 @@ class EagerExecutor:
                 if merged.dtype != torch.float32:
                     merged = merged.float()
                 merged.add_(out)
-        if merged is None:  # no routed entry in any wave: only padding
-            merged = run_on_slots(self.base_method, layer, dispatch_output, slots)
         return merged
 
     def _bounded(self, layer, dispatch_output, slots) -> bool:
