@@ -546,10 +546,10 @@ class AscendAttnBackend(AttentionBackend):
         self.max_kv_len = self.req_to_token_pool.row_width
         self.max_num_pages = (self.max_kv_len + self.page_size - 1) // self.page_size
         self.dcp_fp8_sparse_attention = None
-        if self.dsa_dcp_target and self.kv_cache_dtype == torch.float8_e4m3fn:
+        if self.dsa_dcp_target and (self.kv_cache_dtype == torch.float8_e4m3fn or self.kv_cache_dtype == torch.int8):
             if not self.token_to_kv_pool.dsa_kv_cache_store_fp8:
                 raise ValueError(
-                    "Ascend DSA DCP with FP8 KV requires the A5 packed KV pool."
+                    "Ascend DSA DCP with 8bit KV requires the A5 packed or INT8 packed KV pool."
                 )
             from sgl_kernel_npu.operators.attention import (
                 kv_quant_sparse_flash_attention,
@@ -2882,13 +2882,13 @@ class AscendAttnBackend(AttentionBackend):
                 if self.kv_cache_dtype not in (
                     torch.bfloat16,
                     torch.float16,
+                    torch.float8_e4m3fn,
                     torch.int8,
                 ):
                     raise NotImplementedError(
                         f"KV cache dtype {self.kv_cache_dtype} with decode "
                         "context parallelism is not supported: the DCP sparse "
-                        "attention path has no FP8 handling and is validated "
-                        "only with bf16/fp16/int8 KV."
+                        "attention path supports bf16/fp16/fp8_e4m3/int8 KV."
                     )
                 return forward_dcp_sparse_attention(
                     q_nope=q_nope,

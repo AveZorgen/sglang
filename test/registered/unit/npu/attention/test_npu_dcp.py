@@ -2,7 +2,7 @@
 
 The index arithmetic, buffer geometry, and metadata contracts run on CPU. NPU
 extension modules and operators are stubbed when unavailable. The device test
-checks the INT8-to-BF16 path against an independent CPU attention reference.
+checks packed INT8 attention against an independent CPU attention reference.
 """
 
 from __future__ import annotations
@@ -680,23 +680,29 @@ class TestNpuDcpSparseAttentionContract(CustomTestCase):
                 scaling=1.0,
             )
 
-    def test_packed_fp8_uses_native_kernel_for_prefill_decode_and_verify(self):
-        q = torch.ones(2, 2, 512, dtype=torch.bfloat16)
-        rope = torch.zeros(2, 2, 64, dtype=torch.bfloat16)
-        packed = torch.zeros(3, 128, 1, 656, dtype=torch.float8_e4m3fn)
+    def test_packed_kv_uses_native_kernel_for_prefill_decode_and_verify(self):
+        q = torch.ones(2, 96, 512, dtype=torch.bfloat16)
+        rope = torch.zeros(2, 96, 64, dtype=torch.bfloat16)
         topk = torch.tensor([[[2, -1]], [[-1, -1]]], dtype=torch.int32)
         # The packed kernel leaves zero output and max/sum for the empty row.
-        attention_out = q.clone()
+        attention_out = torch.ones(2, 128, 512, dtype=torch.bfloat16)
         attention_out[1].zero_()
         mock_op = MagicMock(
             return_value=(
                 attention_out,
-                torch.tensor([[[1.0, 1.0], [0.0, 0.0]]]),
-                torch.tensor([[[2.0, 2.0], [0.0, 0.0]]]),
+                torch.tensor([[[1.0], [0.0]]]).expand(1, 2, 128),
+                torch.tensor([[[2.0], [0.0]]]).expand(1, 2, 128),
             )
         )
-        for mode in ("prefill", "decode", "verify"):
-            with self.subTest(mode=mode):
+        for dtype, mode in (
+            (torch.float8_e4m3fn, "prefill"),
+            (torch.float8_e4m3fn, "decode"),
+            (torch.float8_e4m3fn, "verify"),
+            (torch.int8, "decode"),
+            (torch.int8, "verify"),
+        ):
+            with self.subTest(dtype=dtype, mode=mode):
+                packed = torch.zeros(3, 128, 1, 656, dtype=dtype)
                 mock_op.reset_mock()
                 metadata = SimpleNamespace(
                     dcp_block_tables=torch.tensor([[1], [2]], dtype=torch.int32),
@@ -729,12 +735,18 @@ class TestNpuDcpSparseAttentionContract(CustomTestCase):
                 )
                 mock_op.assert_called_once()
                 call = mock_op.call_args.kwargs
-                self.assertIs(call["query"], q)
-                self.assertIs(call["query_rope"], rope)
+                for name, original in (("query", q), ("query_rope", rope)):
+                    padded = call[name]
+                    self.assertEqual(padded.shape[1], 128)
+                    torch.testing.assert_close(padded[:, :96], original)
+                    self.assertFalse(padded[:, 96:].any())
                 self.assertEqual(call["packed_kv"].data_ptr(), packed.data_ptr())
-                self.assertEqual(call["packed_kv"].dtype, torch.uint8)
+                self.assertEqual(
+                    call["packed_kv"].dtype,
+                    torch.int8 if dtype == torch.int8 else torch.uint8,
+                )
                 self.assertEqual(call["packed_kv"].shape, packed.shape)
-                self.assertIs(call["sparse_indices"], topk)
+                torch.testing.assert_close(call["sparse_indices"], topk)
                 self.assertEqual(call["scale_value"], 0.25)
                 torch.testing.assert_close(
                     call["actual_seq_lengths_query"], expected_query_lens
@@ -752,9 +764,11 @@ class TestNpuDcpSparseAttentionContract(CustomTestCase):
                 self.assertTrue(torch.equal(out[0], q[0]))
                 self.assertTrue(torch.equal(out[1], torch.zeros_like(q[1])))
                 self.assertTrue(
-                    torch.allclose(lse[0], 1 + torch.log(torch.full((2,), 2.0)))
+                    torch.allclose(
+                        lse[0], 1 + torch.log(torch.full((q.shape[1],), 2.0))
+                    )
                 )
-                self.assertTrue(torch.isneginf(lse[1]).all())
+                self.assertTrue((lse[1] < -1e30).all())
 
     def test_verify_row_mismatch_fails_before_operator(self):
         q, rope, _, _, topk = self._inputs(2)
@@ -801,26 +815,28 @@ class TestNpuDcpInt8(CustomTestCase):
 
     @staticmethod
     def _attention(**kwargs):
-        """Independent TND softmax reference, including the kernel's -1 stop rule."""
-        query, key, rope = kwargs["query"], kwargs["key"], kwargs["key_rope"]
-        assert kwargs["layout_kv"] == "TND" and "block_table" not in kwargs
-        assert key.dtype == rope.dtype == torch.bfloat16
-        assert key.is_contiguous() and rope.is_contiguous()
+        """Independent paged softmax reference, including the kernel's -1 stop rule."""
+        query = kwargs["query"]
+        cache = kwargs["packed_kv"]
+        rope_dim = kwargs["query_rope"].shape[-1]
+        key, rope = dequantize_dsa_int8_kv(cache.flatten(0, 2), 512, rope_dim)
         outputs, maxima, sums = [], [], []
-        start = 0
-        for i, end in enumerate(kwargs["actual_seq_lengths_kv"].tolist()):
+        for i, length in enumerate(kwargs["actual_seq_lengths_kv"].tolist()):
             indices = kwargs["sparse_indices"][i, 0].tolist()
             if -1 in indices:
                 stop = indices.index(-1)
                 assert all(x == -1 for x in indices[stop:])
                 indices = indices[:stop]
+            assert all(0 <= x < length for x in indices)
             if not indices:
                 outputs.append(torch.zeros_like(query[i], dtype=torch.float32))
                 maxima.append(torch.full((query.shape[1],), -2e38))
-                sums.append(torch.ones(query.shape[1]))
-                start = end
+                sums.append(torch.zeros(query.shape[1]))
                 continue
-            selected = torch.tensor(indices) + start
+            positions = torch.tensor(indices)
+            page_size = cache.shape[1]
+            pages = kwargs["block_table"][i, positions // page_size].long()
+            selected = pages * page_size + positions % page_size
             scores = (
                 query[i].float() @ key[selected, 0].float().T
                 + kwargs["query_rope"][i].float() @ rope[selected, 0].float().T
@@ -832,7 +848,6 @@ class TestNpuDcpInt8(CustomTestCase):
             )
             maxima.append(maximum)
             sums.append(weights.sum(-1))
-            start = end
         return (
             torch.stack(outputs).to(query.dtype),
             torch.stack(maxima)[None],
@@ -860,8 +875,9 @@ class TestNpuDcpInt8(CustomTestCase):
     def test_decode_and_verify_match_physical_page_reference(self):
         self.query = torch.randn(4, 96, 512).bfloat16() * 0.05
         self.query_rope = torch.randn(4, 96, 64).bfloat16() * 0.05
+        # DCP remapping already compacts valid local indices before padding.
         topk = torch.tensor(
-            [[5, -1, 0], [1, 7, 4], [-1, -1, -1], [0, -1, 6]], dtype=torch.int32
+            [[0, -1, -1], [4, 1, -1], [-1, -1, -1], [6, 0, -1]], dtype=torch.int32
         )
         md = SimpleNamespace(
             dcp_block_tables=torch.tensor([[3, 1], [6, 2], [5, 4], [1, 7]]),
@@ -874,12 +890,16 @@ class TestNpuDcpInt8(CustomTestCase):
                 query_lens = torch.tensor(
                     [2, 4] if mode == "verify" else [1, 2, 3, 4], dtype=torch.int32
                 )
-                quant = MagicMock(
-                    side_effect=AssertionError("INT8 DCP must use BF16 attention")
-                )
-                with patch.object(
-                    _dsa_dcp, "sparse_flash_attention", side_effect=self._attention
-                ) as kernel:
+                with (
+                    patch.object(
+                        _dsa_dcp,
+                        "sparse_flash_attention",
+                        side_effect=AssertionError("INT8 must use packed attention"),
+                    ),
+                    patch.object(
+                        self, "_attention", side_effect=self._attention
+                    ) as kernel,
+                ):
                     out, lse = forward_dcp_sparse_attention(
                         q_nope=self.query,
                         q_rope=self.query_rope,
@@ -893,18 +913,24 @@ class TestNpuDcpInt8(CustomTestCase):
                         ),
                         speculative_num_draft_tokens=2 if mode == "verify" else None,
                         scaling=0.1,
-                        fp8_attention=quant,
+                        fp8_attention=kernel,
                     )
-                quant.assert_not_called()
                 call = kernel.call_args.kwargs
                 self.assertEqual(
                     call["actual_seq_lengths_query"].tolist(), [1, 2, 3, 4]
                 )
-                self.assertEqual(call["actual_seq_lengths_kv"].tolist(), [3, 6, 9, 12])
+                torch.testing.assert_close(
+                    call["actual_seq_lengths_kv"],
+                    md.dcp_spec_seq_lens if mode == "verify" else md.dcp_seq_lens,
+                )
                 self.assertEqual(call["sparse_indices"][2, 0].tolist(), [-1, -1, -1])
-                for name in ("query", "query_rope"):
+                for name, original in (
+                    ("query", self.query),
+                    ("query_rope", self.query_rope),
+                ):
                     padded = call[name]
                     self.assertEqual(padded.shape[1], 128)
+                    torch.testing.assert_close(padded[:, :96], original)
                     self.assertFalse(padded[:, 96:].any())
                 self.assertEqual(out.shape, self.query.shape)
                 self.assertEqual(lse.shape, self.query.shape[:2])
@@ -940,7 +966,9 @@ class TestNpuDcpInt8(CustomTestCase):
                 dcp_seq_lens=torch.tensor([16]),
             )
             with patch.object(
-                _dsa_dcp, "sparse_flash_attention", side_effect=self._attention
+                _dsa_dcp,
+                "sparse_flash_attention",
+                side_effect=AssertionError("INT8 must use packed attention"),
             ):
                 out, lse = forward_dcp_sparse_attention(
                     q_nope=self.query[:1],
@@ -955,6 +983,7 @@ class TestNpuDcpInt8(CustomTestCase):
                     forward_batch=SimpleNamespace(forward_mode=_Mode(False)),
                     speculative_num_draft_tokens=None,
                     scaling=0.1,
+                    fp8_attention=self._attention,
                 )
             partials.append(out.float())
             lses.append(lse)
@@ -972,10 +1001,15 @@ class TestNpuDcpInt8(CustomTestCase):
     @unittest.skipUnless(_real_is_npu(), "Ascend NPU required")
     def test_real_npu_partial_matches_cpu_reference(self):
         """Decode and verify preserve attention through graph replay and empty selections."""
-        from sgl_kernel_npu.operators.attention import attention_update
+        from sgl_kernel_npu.operators.attention import (
+            attention_update,
+            kv_quant_sparse_flash_attention,
+        )
 
         topk = torch.full((4, 1, 2048), -1, dtype=torch.int32)
-        topk[:, 0, :3] = torch.tensor([[5, -1, 0], [1, 7, 4], [-1, -1, -1], [0, -1, 6]])
+        topk[:, 0, :3] = torch.tensor(
+            [[0, -1, -1], [4, 1, -1], [-1, -1, -1], [6, 0, -1]]
+        )
         tables = torch.tensor([[3, 1], [6, 2], [5, 4], [1, 7]], dtype=torch.int32)
         lengths = torch.tensor([6, 5, 0, 8], dtype=torch.int32)
 
@@ -991,7 +1025,9 @@ class TestNpuDcpInt8(CustomTestCase):
                         q_rope=self.query_rope[..., :rope_dim]
                         .repeat(1, heads // 2, 1)
                         .to(device),
-                        k_nope=rows.reshape(8, 4, 1, -1).to(device),
+                        k_nope=rows.repeat_interleave(4, dim=0)
+                        .reshape(8, 16, 1, -1)
+                        .to(device),
                         k_rope=None,
                         topk_indices=topk.to(device),
                         actual_seq_lengths_query=torch.tensor(
@@ -1008,14 +1044,16 @@ class TestNpuDcpInt8(CustomTestCase):
                         forward_batch=SimpleNamespace(forward_mode=_Mode(verify)),
                         speculative_num_draft_tokens=2 if verify else None,
                         scaling=0.1,
+                        fp8_attention=(
+                            self._attention
+                            if device == "cpu"
+                            else kv_quant_sparse_flash_attention
+                        ),
                     )
 
-                with patch.object(
-                    _dsa_dcp, "sparse_flash_attention", side_effect=self._attention
-                ):
-                    expected_out, expected_lse = forward_dcp_sparse_attention(
-                        **inputs("cpu")
-                    )
+                expected_out, expected_lse = forward_dcp_sparse_attention(
+                    **inputs("cpu")
+                )
                 device_inputs = inputs("npu")
 
                 def run():
@@ -1034,12 +1072,16 @@ class TestNpuDcpInt8(CustomTestCase):
                         torch.zeros_like(expected_out) if empty else expected_out
                     )
                     torch.testing.assert_close(out, reference, atol=0.01, rtol=0.02)
-                    torch.testing.assert_close(
-                        merged, reference.float(), atol=0.01, rtol=0.02
-                    )
                     if empty:
                         self.assertTrue((lse < -1e30).all())
                     else:
+                        # Fully empty padding rows have no defined merged output.
+                        torch.testing.assert_close(
+                            merged[[0, 1, 3]],
+                            reference[[0, 1, 3]].float(),
+                            atol=0.01,
+                            rtol=0.02,
+                        )
                         torch.testing.assert_close(
                             lse[[0, 1, 3]],
                             expected_lse[[0, 1, 3]],
