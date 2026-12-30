@@ -698,6 +698,7 @@ class TestNpuDcpSparseAttentionContract(CustomTestCase):
             (torch.float8_e4m3fn, "prefill"),
             (torch.float8_e4m3fn, "decode"),
             (torch.float8_e4m3fn, "verify"),
+            (torch.int8, "prefill"),
             (torch.int8, "decode"),
             (torch.int8, "verify"),
         ):

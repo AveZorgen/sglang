@@ -610,7 +610,7 @@ def prepare_dcp_extend_metadata_npu(
 ) -> Optional[NPUDecodeContextParallelMetadata]:
     """DCP metadata for a DSA extend that gathers the prefix KV, else None.
 
-    NPU decode and short-tail BF16/FP16 extends can gather the query and
+    NPU decode and short-tail BF16/FP16/INT8 extends can gather the query and
     read rank-local metadata off the attention backend instead.
     """
     backend = get_mla_dcp_backend(forward_context.get_attn_backend())
@@ -633,8 +633,7 @@ def prepare_dcp_extend_metadata_npu(
         return None
     parallel = runtime_context.get_parallel()
     prefix_sum = sum(int(p) for p in extend_prefix_lens_cpu)
-    # Query gather unpacks a full top-k of INT8 rows per query on every rank.
-    if not is_int8 and not dcp_extend_gathers_kv(
+    if not dcp_extend_gathers_kv(
         [prefix_sum],
         [seq_lens_sum - prefix_sum],
         m.config.num_attention_heads * parallel.attn_dcp_size // parallel.attn_tp_size,

@@ -349,9 +349,9 @@ class TestPrepareDcpExtendMetadata(CustomTestCase):
             out = mod.prepare_dcp_extend_metadata_npu(self._m(), torch.bfloat16, 8, [4])
         self.assertIsInstance(out, NPUDecodeContextParallelMetadata)
 
-    def test_int8_short_extend_gathers_long_prefix(self):
-        """A short INT8 continuation gathers KV even when query traffic is cheaper."""
-        parallel = SimpleNamespace(attn_dcp_size=2, attn_tp_size=16)
+    def test_int8_extend_uses_gather_cost(self):
+        """Short INT8 tails gather Q; longer tails gather the prefix KV."""
+        parallel = SimpleNamespace(attn_dcp_size=16, attn_tp_size=16)
         backend = SimpleNamespace(
             is_draft_worker=False,
             token_to_kv_pool=SimpleNamespace(dsa_kv_cache_store_fp8=True),
@@ -366,17 +366,20 @@ class TestPrepareDcpExtendMetadata(CustomTestCase):
                 return_value=DecodeContextParallelMetadata(),
             ),
         ):
-            for rope_dim in (0, 64):
-                with self.subTest(rope_dim=rope_dim):
+            for rope_dim, tail in product((0, 64), (116, 2048)):
+                with self.subTest(rope_dim=rope_dim, tail=tail):
                     model = self._m()
                     model.config.num_attention_heads = 64
                     model.config.kv_lora_rank = 512
                     model.config.qk_rope_head_dim = rope_dim
                     out = mod.prepare_dcp_extend_metadata_npu(
-                        model, torch.int8, 65536 + 116, [65536]
+                        model, torch.int8, 65536 + tail, [65536]
                     )
-                    self.assertIsInstance(out, NPUDecodeContextParallelMetadata)
-                    self.assertTrue(out.extend_crop_free)
+                    if tail == 116:
+                        self.assertIsNone(out)
+                    else:
+                        self.assertIsInstance(out, NPUDecodeContextParallelMetadata)
+                        self.assertTrue(out.extend_crop_free)
 
 
 class TestPadDcpExtendSend(CustomTestCase):
